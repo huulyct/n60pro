@@ -1,39 +1,92 @@
 #!/bin/sh
 
-# Đợi hệ thống sinh xong cấu hình network mặc định (tránh lỗi chưa có file)
+# Đợi hệ thống sinh xong cấu hình network mặc định
 [ -f /etc/config/network ] || exit 1
 
+. /lib/functions.sh
 
 # ====================================================================
-# 4. CẤU HÌNH WI-FI ĐỘNG (CHỈ BẬT 5G, WPA3 THUẦN)
+# 1. CẤU HÌNH WI-FI ĐỘNG (2.4GHz & 5GHz)
 # ====================================================================
 
 [ -f /etc/config/wireless ] || wifi config
 config_load wireless
 
-change_wifi() {
-    local config="$1"
+configure_wifi() {
+    local cfg="$1"
     local device
-    config_get device "$config" device
+    config_get device "$cfg" device
+    [ -z "$device" ] && return
 
-    local band
+    # Lấy thông số band và hwmode để nhận diện chính xác trên các dòng chip mới
+    local band hwmode
     config_get band "$device" band
+    config_get hwmode "$device" hwmode
 
-    if [ "$band" = "2g" ]; then
-        uci set wireless."$device".disabled='1' # Tắt 2.4GHz
+    # Xác định băng tần 2.4GHz
+    if [ "$band" = "2g" ] || [ "$hwmode" = "11g" ] || [ "$hwmode" = "11b" ]; then
+        uci set wireless."$device".disabled='0'
+        uci set wireless."$cfg".ssid='CCTV'
+        uci set wireless."$cfg".encryption='sae-compat'
+        uci set wireless."$cfg".key='12345678'
+
+    # Xác định băng tần 5GHz
+    elif [ "$band" = "5g" ] || [ "$hwmode" = "11a" ]; then
+        uci set wireless."$device".disabled='0'
+        uci set wireless."$device".country='US'
+        uci set wireless."$device".htmode='HE160' # Độ rộng băng thông 160MHz (chuẩn Wi-Fi 6)
         
-    elif [ "$band" = "5g" ]; then
-        uci set wireless."$device".disabled='0' # Bật 5GHz
-        uci set wireless."$config".ssid='DKM VIETTEL'
-        uci set wireless."$config".encryption='sae' # WPA3-SAE
-        uci set wireless."$config".key='12344321'
-        uci set wireless."$config".ieee80211w='2' # PMF = Required (Bắt buộc cho WPA3)
+        uci set wireless."$cfg".ssid='DKM VIETTEL'
+        uci set wireless."$cfg".encryption='sae'
+        uci set wireless."$cfg".key='12344321'
     fi
 }
-config_foreach change_wifi wifi-iface
+
+config_foreach configure_wifi wifi-iface
 
 # ====================================================================
-# 5. DỌN SẠCH CẤU HÌNH MWAN3 (Giữ nguyên Rule trống, xóa các thành phần khác)
+# 2. XÓA WAN CŨ VÀ TẠO MỚI 'wana' (PPPoE)
+# ====================================================================
+
+# Lưu lại tên cổng vật lý (device) hoặc ifname của wan mặc định trước khi xóa
+WAN_DEVICE=$(uci -q get network.wan.device)
+[ -z "$WAN_DEVICE" ] && WAN_DEVICE=$(uci -q get network.wan.ifname)
+
+# Xóa toàn bộ các interface có tên bắt đầu bằng 'wan'
+for iface in $(uci show network | awk -F'[.=]' '/=interface/ {print $2}'); do
+    case "$iface" in
+        wan*)
+            uci -q delete network."$iface"
+            ;;
+    esac
+done
+
+# Khởi tạo interface PPPoE mới tên là 'wana' (không can thiệp các tùy chọn IPv6)
+if [ -n "$WAN_DEVICE" ]; then
+    uci set network.wana='interface'
+    uci set network.wana.device="$WAN_DEVICE"
+    uci set network.wana.proto='pppoe'
+    uci set network.wana.username='TAI_KHOAN_PPPOE_CUA_BAN'
+    uci set network.wana.password='MAT_KHAU_PPPOE'
+    uci set network.wana.mtu='1492'
+    uci set network.wana.metric='100'
+fi
+
+# Thêm 'wana' vào vùng tường lửa (firewall zone) tên là 'wan'
+config_load firewall
+
+add_wana_to_zone() {
+    local cfg="$1"
+    local name
+    config_get name "$cfg" name
+    if [ "$name" = "wan" ]; then
+        uci add_list firewall."$cfg".network='wana'
+    fi
+}
+config_foreach add_wana_to_zone zone
+
+# ====================================================================
+# 3. XÓA TOÀN BỘ CẤU HÌNH MWAN3
 # ====================================================================
 
 if [ -f /etc/config/mwan3 ]; then
@@ -44,40 +97,19 @@ if [ -f /etc/config/mwan3 ]; then
 fi
 
 # ====================================================================
-# 6. CẤU HÌNH DNS-OVER-HTTPS (CLOUDFLARE)
+# LƯU CẤU HÌNH VÀ KHỞI ĐỘNG LẠI DỊCH VỤ
 # ====================================================================
 
-if [ -f /etc/config/https-dns-proxy ]; then
-    while uci -q delete https-dns-proxy.@https-dns-proxy[0]; do :; done
-    
-    uci set https-dns-proxy.cloudflare="https-dns-proxy"
-    uci set https-dns-proxy.cloudflare.bootstrap_dns="1.1.1.1,1.0.0.1"
-    uci set https-dns-proxy.cloudflare.resolver_url="https://cloudflare-dns.com/dns-query"
-    uci set https-dns-proxy.cloudflare.listen_addr="127.0.0.1"
-    uci set https-dns-proxy.cloudflare.listen_port="5053"
-    
-    uci commit https-dns-proxy
-    /etc/init.d/https-dns-proxy enable
-fi
-
-if [ -f /etc/config/dhcp ]; then
-    while uci -q delete dhcp.@dnsmasq[0].server; do :; done
-    uci add_list dhcp.@dnsmasq[0].server='127.0.0.1#5053'
-    uci set dhcp.@dnsmasq[0].noresolv='1'
-    uci set dhcp.@dnsmasq[0].cachesize='1000'
-    uci set dhcp.@dnsmasq[0].no_negcache='1'
-fi
-
-# ====================================================================
-# 7. LƯU LẠI TOÀN BỘ CẤU HÌNH VÀ DỌN DẸP SCRIPT
-# ====================================================================
-
+uci commit wireless
 uci commit network
 uci commit firewall
-uci commit wireless
-uci commit dhcp
 [ -f /etc/config/mwan3 ] && uci commit mwan3
 
-# Tự động hủy script sau khi chạy để đảm bảo chỉ chạy 1 lần duy nhất ở First Boot
+wifi reload
+/etc/init.d/network restart
+/etc/init.d/firewall restart
+[ -f /etc/init.d/mwan3 ] && /etc/init.d/mwan3 restart
+
+# Tự xóa script để không chạy lại ở những lần khởi động sau
 rm -f /etc/uci-defaults/99-custom-network
 exit 0
